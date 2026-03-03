@@ -1,0 +1,314 @@
+import os
+import sys
+import ctypes
+import numpy as np
+import pandas as pd
+import networkx as nx
+import torch
+import torch.nn.functional as F
+from torch_geometric.nn import GATConv
+from torch_geometric.data import Data, DataLoader
+import matplotlib.pyplot as plt
+import plotly.graph_objects as go
+from scipy.optimize import curve_fit
+from scipy.stats import linregress
+from concurrent.futures import ProcessPoolExecutor, as_completed
+import warnings
+
+warnings.filterwarnings('ignore')
+
+# ==============================================================================
+# 1. CONFIGURATION
+# ==============================================================================
+class Config:
+    INP_FILE     = "inp.dat"
+    BASE_DIR     = "Parallel_Analysis_Output"
+    
+    # Library Paths (Must be absolute for worker processes)
+    LIB_SIMPAR   = os.path.abspath("./libsimpar.so")
+    LIB_RDTRJ    = os.path.abspath("./librdtrj.so")
+    LIB_CRPOINT  = os.path.abspath("./libcrpoint.so")
+    LIB_FREE     = os.path.abspath("./libfree.so")
+
+    # Physics
+    TAU_ALPHA    = 2000
+    TA_WINDOW    = 200
+    JUMP_THRESH  = 0.45
+    MAX_DIST     = 2.2
+    KAPPA_SCREEN = 0.35
+    
+    # AI
+    GAT_HIDDEN   = 16
+    GAT_HEADS    = 4
+    EPOCHS       = 100
+    LR           = 0.005
+    CORES        = 10 # Leave 2 cores free for OS/GPU
+
+os.makedirs(Config.BASE_DIR, exist_ok=True)
+
+# ==============================================================================
+# 2. WORKER UTILITIES (Must run inside every process)
+# ==============================================================================
+class WorkerLoader:
+    """Independent loader for each process."""
+    def __init__(self):
+        try:
+            self.librd = ctypes.CDLL(Config.LIB_RDTRJ)
+            self.libcr = ctypes.CDLL(Config.LIB_CRPOINT)
+            self.libfr = ctypes.CDLL(Config.LIB_FREE)
+        except: pass # Main process might not need this, workers do
+
+    def read_file_chunk(self, f_idx, npart, nrec):
+        """Reads a file into numpy array."""
+        st, ts = ctypes.POINTER(ctypes.c_long)(), ctypes.POINTER(ctypes.c_double)()
+        g = ctypes.POINTER(ctypes.POINTER(ctypes.POINTER(ctypes.c_double)))()
+        gmob = ctypes.POINTER(ctypes.POINTER(ctypes.POINTER(ctypes.c_double)))()
+        
+        self.libcr.alloc_Phase_traj(nrec, npart, ctypes.byref(g), ctypes.byref(gmob), ctypes.byref(st), ctypes.byref(ts))
+        self.librd.rdtrjf(npart, nrec, g, ts, st, f_idx)
+        
+        arr = np.zeros((nrec, npart, 3), dtype=np.float32)
+        for t in range(nrec):
+            for p in range(npart):
+                arr[t, p] = [g[t][p][0], g[t][p][1], g[t][p][2]]
+                
+        self.libfr.free_traj_buffers(nrec, npart, g, gmob)
+        return arr
+
+    def fetch_block(self, start_step, duration, params):
+        """Random access stitching logic."""
+        buffer = np.zeros((duration, params['npart'], 3), dtype=np.float32)
+        filled = 0
+        
+        while filled < duration:
+            curr = start_step + filled
+            if curr >= params['total_steps']: break
+            
+            f_idx = curr // params['nrec_per_file']
+            local_t = curr % params['nrec_per_file']
+            
+            # Read specific file
+            # Optimization: In a real worker, you might cache the last read file 
+            # to avoid re-reading if the block is contiguous.
+            file_data = self.read_file_chunk(f_idx, params['npart'], params['nrec_per_file'])
+            
+            avail = params['nrec_per_file'] - local_t
+            take = min(duration - filled, avail)
+            
+            buffer[filled:filled+take] = file_data[local_t:local_t+take]
+            filled += take
+            
+        return buffer, filled
+
+# ==============================================================================
+# 3. PHYSICS & MATH (Pure Functions)
+# ==============================================================================
+# (Same logic as before, condensed for brevity)
+def pbc(v, L): return v - L * np.round(v / L)
+def mytanh(x, c1, t0, a, c2): return c1 * np.tanh((x - t0) / a) + c2
+
+def get_asymmetry(traj, p, L):
+    path = traj[:, p, :]
+    unfolded = np.zeros_like(path)
+    unfolded[0] = path[0]
+    for t in range(1, len(path)): unfolded[t] = unfolded[t-1] + pbc(path[t]-path[t-1], L)
+    fluc = unfolded - np.mean(unfolded, axis=0)
+    vals = np.linalg.eigvalsh(np.cov(fluc.T))
+    return (vals[2] - 0.5*(vals[0]+vals[1]))/(np.sum(vals)+1e-9)
+
+def get_stress(u, r, n):
+    rm = np.linalg.norm(r)
+    if rm < 0.5: return 0.0
+    rh = r/rm
+    dip = (np.outer(u, rh)+np.outer(rh, u))/rm**3
+    return abs(np.dot(n, np.dot(dip*np.exp(-Config.KAPPA_SCREEN*rm), n)))
+
+# ==============================================================================
+# 4. PARALLEL WORKER FUNCTION
+# ==============================================================================
+def process_single_block(b_idx, start_step, params):
+    """
+    This runs in a separate CPU Core.
+    """
+    # 1. Init Loader locally (CTypes restriction)
+    loader = WorkerLoader()
+    traj, length = loader.fetch_block(start_step, Config.TAU_ALPHA, params)
+    
+    if length < Config.TAU_ALPHA: return None # End of file
+    
+    L = params['L']
+    excitons = []
+    
+    # 2. Physics: Detect Instantons
+    # (Using the simplified loop for the parallel demo)
+    for p in range(params['npart']):
+        asym = get_asymmetry(traj, p, L)
+        for t in range(Config.TA_WINDOW, length - Config.TA_WINDOW, 100):
+            d = pbc(traj[t+Config.TA_WINDOW, p] - traj[t-Config.TA_WINDOW, p], L)
+            if np.linalg.norm(d) > Config.JUMP_THRESH:
+                # Tanh Fit
+                disp = np.linalg.norm(pbc(traj[t-50:t+50, p] - traj[t-50, p], L), axis=1)
+                try:
+                    popt, _ = curve_fit(mytanh, np.arange(100), disp, p0=[0.5, 50, 10, 0])
+                    t0 = int(popt[1]) + t - 50
+                    if 0 <= t0 < length:
+                        excitons.append({
+                            't': start_step + t0, # Global
+                            'loc_t': t0,
+                            'pos': traj[t0, p],
+                            'u': d,
+                            'n': np.array([0,0,1]),
+                            'asym': asym,
+                            'amp': popt[0]*2
+                        })
+                        break
+                except: continue
+
+    if len(excitons) < 5: return None
+
+    # 3. Physics: Build Graph
+    excitons.sort(key=lambda x: x['t'])
+    edge_index, edge_attr = [], []
+    G_stats = nx.DiGraph()
+    
+    for j, child in enumerate(excitons):
+        cands = []
+        for i in range(j-1, -1, -1):
+            if child['t'] - excitons[i]['t'] > Config.TAU_ALPHA/2: break
+            dr = pbc(child['pos'] - excitons[i]['pos'], L)
+            dist = np.linalg.norm(dr)
+            if dist < Config.MAX_DIST: cands.append((i, dist, dr))
+        
+        if cands:
+            bi, bd, bdr = min(cands, key=lambda x: x[1])
+            w = get_stress(excitons[bi]['u'], bdr, child['n'])
+            
+            edge_index.append([bi, j])
+            edge_attr.append([bd, w])
+            G_stats.add_edge(bi, j, weight=w)
+
+    # 4. Prepare Output Data (Must be picklable)
+    # Convert to standard python lists/numpy for transport back to main
+    
+    # AI Data Features
+    x_feat = [[e['asym'], e['amp'], e['loc_t']/Config.TAU_ALPHA] for e in excitons]
+    y_target = [G_stats.out_degree(i) if i in G_stats else 0 for i in range(len(excitons))]
+    
+    # Stats
+    comps = list(nx.weakly_connected_components(G_stats))
+    stats = {
+        'block': b_idx,
+        'kappa': np.mean([d for n,d in G_stats.out_degree()]) if G_stats.size() else 0,
+        'avg_avalanche': np.mean([len(c) for c in comps]) if comps else 0,
+        'n_events': len(excitons)
+    }
+    
+    return {
+        'stats': stats,
+        'x': x_feat,
+        'edge_index': edge_index,
+        'edge_attr': edge_attr,
+        'y': y_target,
+        'avalanche_sizes': [len(c) for c in comps]
+    }
+
+# ==============================================================================
+# 5. MAIN (Orchestrator)
+# ==============================================================================
+def get_global_params():
+    """Reads inp.dat and simpar."""
+    try:
+        lib = ctypes.CDLL(Config.LIB_SIMPAR)
+        nc, npc, bl, nr, nf = ctypes.c_int(), ctypes.c_int(), ctypes.c_double(), ctypes.c_int(), ctypes.c_int()
+        td, nsi = ctypes.c_double(), ctypes.c_int()
+        lib.simpardynplyf(ctypes.byref(nc), ctypes.byref(npc), ctypes.byref(bl), ctypes.byref(nr), ctypes.byref(td), ctypes.byref(nf), ctypes.byref(nsi))
+        
+        with open(Config.INP_FILE) as f:
+            l = f.readline().split()
+            tf, si = float(l[2]), float(l[3])
+            
+        return {
+            'npart': nc.value*npc.value, 'L': bl.value, 'nrec_per_file': nr.value,
+            'total_steps': int(round(tf/si))+1, 'nfiles': nf.value
+        }
+    except: sys.exit("Error reading parameters.")
+
+class GAT(torch.nn.Module): # Defined in main scope for pickling
+    def __init__(self):
+        super().__init__()
+        self.c1 = GATConv(3, 16, heads=4, edge_dim=2)
+        self.c2 = GATConv(64, 16, heads=1, edge_dim=2)
+        self.out = torch.nn.Linear(16, 1)
+    def forward(self, d):
+        x = F.elu(self.c1(d.x, d.edge_index, d.edge_attr))
+        x = F.elu(self.c2(x, d.edge_index, d.edge_attr))
+        return self.out(x)
+
+if __name__ == "__main__":
+    params = get_global_params()
+    num_blocks = params['total_steps'] // Config.TAU_ALPHA
+    print(f"[*] Starting Parallel Analysis on {Config.CORES} cores.")
+    print(f"[*] Total Blocks: {num_blocks} (Tau_Alpha={Config.TAU_ALPHA})")
+
+    # A. Parallel Processing
+    results = []
+    avalanche_data = []
+    gat_list = []
+    
+    with ProcessPoolExecutor(max_workers=Config.CORES) as executor:
+        futures = {
+            executor.submit(process_single_block, b, b*Config.TAU_ALPHA, params): b 
+            for b in range(num_blocks)
+        }
+        
+        for future in as_completed(futures):
+            res = future.result()
+            if res:
+                results.append(res['stats'])
+                avalanche_data.extend(res['avalanche_sizes'])
+                
+                # Reconstruct PyTorch Data Object
+                x = torch.tensor(res['x'], dtype=torch.float)
+                y = torch.tensor(res['y'], dtype=torch.float).view(-1,1)
+                
+                if res['edge_index']:
+                    ei = torch.tensor(res['edge_index'], dtype=torch.long).t().contiguous()
+                    ea = torch.tensor(res['edge_attr'], dtype=torch.float)
+                else:
+                    ei = torch.empty((2,0), dtype=torch.long)
+                    ea = torch.empty((0,2), dtype=torch.float)
+                
+                gat_list.append(Data(x=x, edge_index=ei, edge_attr=ea, y=y))
+                print(f"    [+] Block {res['stats']['block']} Done. (Events: {res['stats']['n_events']})")
+
+    # B. Aggregation & Training
+    df = pd.DataFrame(results)
+    df.to_csv(f"{Config.BASE_DIR}/stats.csv", index=False)
+    print(f"\n[*] Blocks Processed: {len(results)}. Mean Kappa: {df['kappa'].mean():.4f}")
+
+    if gat_list:
+        print("[*] Training AI Model...")
+        model = GAT()
+        opt = torch.optim.Adam(model.parameters(), lr=Config.LR)
+        loader = DataLoader(gat_list, batch_size=8, shuffle=True) # Larger batch size for parallel data
+        
+        model.train()
+        for ep in range(Config.EPOCHS):
+            loss_acc = 0
+            for batch in loader:
+                opt.zero_grad()
+                pred = model(batch)
+                loss = F.mse_loss(pred, batch.y)
+                loss.backward()
+                opt.step()
+                loss_acc += loss.item()
+            if ep % 20 == 0: print(f"    Epoch {ep}: Loss {loss_acc:.4f}")
+            
+        torch.save(model.state_dict(), f"{Config.BASE_DIR}/gat.pth")
+        
+        # Plotting
+        plt.figure()
+        plt.hist(avalanche_data, bins=30, log=True, color='purple')
+        plt.title("Avalanche Size Distribution")
+        plt.savefig(f"{Config.BASE_DIR}/avalanches.png")
+        print("[DONE] Parallel analysis complete.")
